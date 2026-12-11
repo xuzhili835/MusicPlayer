@@ -195,9 +195,7 @@ window.PlayerUI = {
     // 音量控制
     setVolume(volume) {
         this.volume = Math.max(0, Math.min(100, volume));
-        if (this.audio) {
-            this.audio.volume = this.volume / 100;
-        }
+        this.applyEffectiveVolume();
 
         const volumeRange = document.getElementById('volume-range');
         if (volumeRange) {
@@ -213,6 +211,22 @@ window.PlayerUI = {
         this.saveSettings();
     },
 
+    // 实际音量 = 滑杆音量 × 当前歌曲响度增益（10^(gain/20)，EBU R128 补偿）。
+    // setVolume / playSong 必须统一走这里：此前 setVolume 直接写 audio.volume，
+    // 播放中一动滑杆就把补偿洗掉——增益为负的歌（被压低的响歌）瞬间变响，
+    // "没调音量、只是点了一下滑杆，声音明显变大"就是这个
+    applyEffectiveVolume() {
+        if (!this.audio) return;
+        let gain = 0;
+        if (this.volumeSyncEnabled !== false && this.currentSong
+                && typeof this.currentSong.volume_gain === 'number'
+                && isFinite(this.currentSong.volume_gain)) {
+            gain = this.currentSong.volume_gain;
+        }
+        const effective = Math.max(0, Math.min(1, (this.volume / 100) * Math.pow(10, gain / 20)));
+        this.audio.volume = effective;
+    },
+
     toggleMute() {
         if (this.volume > 0) {
             this.lastVolume = this.volume;
@@ -222,29 +236,16 @@ window.PlayerUI = {
         }
     },
 
-    // 应用音量补偿（EBU R128 增益）
+    // 应用音量补偿（EBU R128 增益）：切歌/开关变化时刷新缓存再应用，
+    // 实际计算统一走 applyEffectiveVolume，与 setVolume 保持同一口径
     async applyVolumeCompensation() {
-        if (!this.currentSong || !this.audio) return;
-
+        if (!this.audio) return;
         try {
-            const volumeSyncEnabled = await electronAPI.database.getSetting('volume_sync_enabled', true);
-
-            if (!volumeSyncEnabled) {
-                this.audio.volume = this.volume / 100;
-                return;
-            }
-
-            if (this.currentSong.volume_gain !== null && this.currentSong.volume_gain !== undefined) {
-                const baseVolume = this.volume / 100;
-                const gain = this.currentSong.volume_gain;
-                const compensatedVolume = baseVolume * Math.pow(10, gain / 20);
-                this.audio.volume = Math.max(0, Math.min(1, compensatedVolume));
-            } else {
-                this.audio.volume = this.volume / 100;
-            }
+            this.volumeSyncEnabled = await electronAPI.database.getSetting('volume_sync_enabled', true);
         } catch (error) {
-            this.audio.volume = this.volume / 100;
+            this.volumeSyncEnabled = true;
         }
+        this.applyEffectiveVolume();
     },
 
     // 同步歌曲音量

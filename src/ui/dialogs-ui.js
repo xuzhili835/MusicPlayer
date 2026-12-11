@@ -707,6 +707,11 @@ window.DialogsUI = {
                 volumeSyncToggle.addEventListener('change', async () => {
                     try {
                         await electronAPI.database.setSetting('volume_sync_enabled', volumeSyncToggle.checked);
+                        // 正在播放时立即应用（重读开关缓存并按补偿口径重算），
+                        // 否则要等下一次切歌才生效
+                        if (this.currentSong) {
+                            await this.applyVolumeCompensation();
+                        }
                         this.showMessage(volumeSyncToggle.checked ? '音量自动平衡已启用' : '音量自动平衡已停用', 'info');
                     } catch (error) {
                         this.showMessage('保存失败: ' + error.message, 'error');
@@ -727,6 +732,16 @@ window.DialogsUI = {
                                 ? `目标响度已设为 ${newTargetLufs} LUFS，已更新 ${result.updated} 项增益`
                                 : `目标响度已设为 ${newTargetLufs} LUFS`, 'success');
                             await this.refreshCurrentView();
+                            // 增益全部重算后，正在播放这首歌的增益对象也要换新值，
+                            // 否则当前曲还挂在旧增益上、动滑杆时会用旧值计算
+                            if (this.currentSong) {
+                                const refreshed = (this.playlist || []).find(s => s && s.id === this.currentSong.id);
+                                if (refreshed) {
+                                    this.currentSong.volume_gain = refreshed.volume_gain;
+                                    this.currentSong.integrated_loudness = refreshed.integrated_loudness;
+                                }
+                                await this.applyVolumeCompensation();
+                            }
                         }
                     } catch (error) {
                         this.showMessage('保存失败: ' + error.message, 'error');
@@ -832,8 +847,17 @@ window.DialogsUI = {
                             if (key.length === 1) key = key.toUpperCase();
                             parts.push(key);
 
-                            // 同一键不能绑两个动作：若已被其他动作占用则顶掉旧的
                             const newAcc = parts.join('+');
+
+                            // 裸键（无修饰键的字母/方向键等）做全局快捷键会在系统层
+                            // 独占该按键：任何应用按下都触发遮罩、原功能失效。
+                            // 键位是用户自己的选择、后果自负，这里只提示不阻止
+                            const hasModifier = e.ctrlKey || e.altKey || e.shiftKey;
+                            const isFunctionKey = /^F([1-9]|1[0-2])$/i.test(e.key);
+                            const isMediaKey = /^Media[A-Z]/.test(e.key);
+                            if (!hasModifier && !isFunctionKey && !isMediaKey) {
+                                this.showMessage(`已绑定裸键 ${newAcc}：该键将被全局独占，任何应用按下都会触发隐私遮罩`, 'warning');
+                            }
                             for (const other of Object.keys(pendingKeys)) {
                                 if (other !== action && pendingKeys[other] && pendingKeys[other].toLowerCase() === newAcc.toLowerCase()) {
                                     pendingKeys[other] = '';
