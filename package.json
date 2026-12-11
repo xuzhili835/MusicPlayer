@@ -90,7 +90,7 @@
       "installerIcon": "build/converted-image.ico",
       "uninstallerIcon": "build/converted-image.ico",
       "installerHeaderIcon": "build/converted-image.ico",
-      "createDesktopShortcut": true,
+      "createDesktopShortcut": "once",
       "createStartMenuShortcut": true,
       "shortcutName": "Sakura Echo"
     }

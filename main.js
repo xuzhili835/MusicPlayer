@@ -185,6 +185,16 @@ class BiliMusicPlayer {
                 if (!this.privacySettings.keys) {
                     this.privacySettings.keys = { overlay: 'F9', overlay_minimize: '', audio_only: '', quit: '' };
                 }
+
+                // 清掉旧格式残留字段（{accelerator, action} 单键位时代），
+                // 避免和新 keys 结构混存造成误读。键位本身不强制：裸键也好
+                // 组合键也好是用户的选择，后果由录制时的警告提示告知
+                if ('accelerator' in this.privacySettings || 'action' in this.privacySettings) {
+                    delete this.privacySettings.accelerator;
+                    delete this.privacySettings.action;
+                    await this.database.setSetting('privacy_settings', this.privacySettings);
+                    console.log('隐私设置旧格式残留字段已清理');
+                }
             }
 
             this.applyPrivacyShortcuts();
@@ -194,8 +204,7 @@ class BiliMusicPlayer {
     }
 
     // 注册/重新注册全部老板键（每个动作独立键位，空 = 不绑定）
-    applyPrivacyShortcuts() {
-        try {
+    applyPrivacyShortcuts() {        try {
             try { globalShortcut.unregisterAll(); } catch (e) { /* 忽略 */ }
 
             if (!this.privacySettings.enabled) {
@@ -652,9 +661,12 @@ class BiliMusicPlayer {
             },
             skipTaskbar: true
         });
-        // 置顶层级取 screen-saver，压过普通置顶窗口
+        // 置顶层级取 screen-saver，压过普通置顶窗口（歌词窗口常驻置顶，不再作为锁的语义）
         this.lyricsWindow.setAlwaysOnTop(true, 'screen-saver');
-        this.lyricsLocked = true;
+        // 锁 = 鼠标穿透：默认未锁定（可拖动定位）；pointerOnStrip 记录指针
+        // 是否在右侧按钮条上，穿透态下只有按钮条悬停时临时恢复交互
+        this.lyricsLocked = false;
+        this.lyricsPointerOnStrip = false;
 
         // 白框根因：Electron 35.5.0~37 携带的 Chromium 补丁在窗口失活时错误
         // 应用背景材质，给无框透明窗口画出白色非客户区（electron/electron#47946，
@@ -738,14 +750,24 @@ class BiliMusicPlayer {
                     .lyric-swap-next {
                         animation: lyric-swap-next 0.38s ease-out 0.06s backwards;
                     }
-                    .win-btn {
+                    /* 右侧控制条：锁 + 关闭按钮的统一容器。穿透态下靠 mouseenter
+                       通知主进程临时恢复交互，是穿透时唯一的可操作区 */
+                    .control-strip {
                         -webkit-app-region: no-drag;
                         position: absolute;
-                        top: 50%;
-                        transform: translateY(-50%);
-                        width: 26px;
-                        height: 26px;
-                        border-radius: 8px;
+                        top: 0;
+                        right: 0;
+                        height: 100%;
+                        width: 76px;
+                        display: flex;
+                        align-items: center;
+                        justify-content: center;
+                        gap: 4px;
+                    }
+                    .win-btn {
+                        width: 28px;
+                        height: 28px;
+                        border-radius: 50%;
                         background: transparent;
                         border: none;
                         color: rgba(255,255,255,0.55);
@@ -753,30 +775,33 @@ class BiliMusicPlayer {
                         display: flex;
                         align-items: center;
                         justify-content: center;
-                        transition: background 0.15s ease, color 0.15s ease;
+                        transition: background 0.15s ease, color 0.15s ease, box-shadow 0.15s ease, opacity 0.15s ease;
                     }
                     .win-btn:hover {
                         background: rgba(255,255,255,0.16);
                         color: rgba(255,255,255,0.95);
                     }
-                    /* 锁定（置顶）：图标点亮；解锁后回到暗淡的 ghost 态 */
-                    .lock-btn {
-                        right: 36px;
+                    /* 锁定（穿透）态：胶囊变淡提示"幽灵模式"，按钮微隐，
+                       指针进入控制条时点亮 */
+                    body.locked #lyrics-container {
+                        background: rgba(15, 18, 28, 0.5);
+                        border-color: rgba(255,255,255,0.08);
+                        cursor: default;
                     }
+                    body.locked .win-btn { opacity: 0.4; }
+                    .control-strip:hover .win-btn { opacity: 1; }
                     .lock-btn.locked {
-                        color: rgba(255,255,255,0.95);
+                        color: rgba(255, 194, 209, 0.95);
+                        filter: drop-shadow(0 0 5px rgba(255, 160, 185, 0.55));
                     }
                     .lock-btn.locked:hover {
-                        background: rgba(255,255,255,0.16);
+                        background: rgba(255, 160, 185, 0.18);
                     }
                     .lock-btn .shackle-open { display: none; }
                     .lock-btn:not(.locked) .shackle-closed { display: none; }
                     .lock-btn:not(.locked) .shackle-open { display: block; }
-                    .close-btn {
-                        right: 8px;
-                    }
                     .close-btn:hover {
-                        background: rgba(220,60,60,0.8);
+                        background: rgba(220,60,60,0.85);
                         color: #fff;
                     }
                 </style>
@@ -786,24 +811,26 @@ class BiliMusicPlayer {
                     <div class="lyrics" id="lyrics-text">♪ 暂无歌词 ♪</div>
                     <div class="lyrics-next" id="lyrics-next"></div>
                 </div>
-                <button class="win-btn lock-btn locked" id="lock-btn" title="置顶锁定中，点击解除置顶">
-                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                        <rect x="4" y="11" width="16" height="10" rx="2.5"></rect>
-                        <path class="shackle-closed" d="M8 11V7a4 4 0 0 1 8 0v4"></path>
-                        <path class="shackle-open" d="M8 11V7a4 4 0 0 1 7.6-1.7"></path>
-                    </svg>
-                </button>
-                <button class="win-btn close-btn" id="close-btn" title="关闭桌面歌词">
-                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
-                        <line x1="18" y1="6" x2="6" y2="18"></line>
-                        <line x1="6" y1="6" x2="18" y2="18"></line>
-                    </svg>
-                </button>
+                <div class="control-strip" id="control-strip">
+                    <button class="win-btn lock-btn" id="lock-btn" title="锁定歌词：鼠标穿透，防止工作时误触">
+                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                            <rect x="4" y="11" width="16" height="10" rx="2.5"></rect>
+                            <path class="shackle-closed" d="M8 11V7a4 4 0 0 1 8 0v4"></path>
+                            <path class="shackle-open" d="M8 11V7a4 4 0 0 1 7.6-1.7"></path>
+                        </svg>
+                    </button>
+                    <button class="win-btn close-btn" id="close-btn" title="关闭桌面歌词">
+                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+                            <line x1="18" y1="6" x2="6" y2="18"></line>
+                            <line x1="6" y1="6" x2="18" y2="18"></line>
+                        </svg>
+                    </button>
+                </div>
                 <script>
                     // 注意：contextIsolation 环境下没有 require，必须使用 preload 暴露的 API
                     const lyricsAPI = window.electronAPI ? window.electronAPI.desktopLyrics : null;
 
-                    // 置顶锁定切换 + 状态回推同步按钮外观
+                    // 穿透锁定切换 + 状态回推同步按钮/整窗外观
                     const lockBtn = document.getElementById('lock-btn');
                     lockBtn.addEventListener('click', (e) => {
                         e.stopPropagation();
@@ -812,9 +839,20 @@ class BiliMusicPlayer {
                     if (lyricsAPI && lyricsAPI.onLockChanged) {
                         lyricsAPI.onLockChanged((locked) => {
                             lockBtn.classList.toggle('locked', !!locked);
-                            lockBtn.title = locked ? '置顶锁定中，点击解除置顶' : '未置顶，点击恢复置顶';
+                            document.body.classList.toggle('locked', !!locked);
+                            lockBtn.title = locked ? '已锁定：鼠标穿透歌词（悬停右侧按钮区可操作）' : '锁定歌词：鼠标穿透，防止工作时误触';
                         });
                     }
+
+                    // 指针进出控制条：穿透态下只有这块区域临时恢复交互，
+                    // 主进程据此计算 setIgnoreMouseEvents 的实际开关
+                    const strip = document.getElementById('control-strip');
+                    strip.addEventListener('mouseenter', () => {
+                        if (lyricsAPI && lyricsAPI.sendHover) lyricsAPI.sendHover(true);
+                    });
+                    strip.addEventListener('mouseleave', () => {
+                        if (lyricsAPI && lyricsAPI.sendHover) lyricsAPI.sendHover(false);
+                    });
 
                     // 关闭按钮事件
                     document.getElementById('close-btn').addEventListener('click', (e) => {
@@ -840,11 +878,26 @@ class BiliMusicPlayer {
         // 窗口关闭时
         this.lyricsWindow.on('closed', () => {
             this.lyricsWindow = null;
+            this.lyricsLocked = false;
+            this.lyricsPointerOnStrip = false;
             // 通知渲染端同步「词」按钮三态（用户直接点窗口 × 关闭的场景）
             if (this.mainWindow && !this.mainWindow.isDestroyed()) {
                 this.mainWindow.webContents.send('lyrics-window-visibility', false);
             }
         });
+    }
+
+    // 计算并应用歌词窗口的鼠标穿透：锁定且指针不在控制条上时整体穿透
+    // （事件直达底层应用），其余情况正常交互。forward:true 让穿透态下
+    // mousemove 仍送达渲染进程，控制条才有机会通过 hover 恢复交互
+    applyLyricsMousePass() {
+        if (!this.lyricsWindow || this.lyricsWindow.isDestroyed()) return;
+        const pass = this.lyricsLocked && !this.lyricsPointerOnStrip;
+        try {
+            this.lyricsWindow.setIgnoreMouseEvents(pass, { forward: true });
+        } catch (e) {
+            console.warn('设置歌词鼠标穿透失败:', e.message);
+        }
     }
 
     // DWMWA_BORDER_COLOR(34) 设为 COLOR_NONE(-2)：Win11 可能给无框窗口
@@ -2499,12 +2552,19 @@ $v = -2
             }
         });
 
-        // 置顶锁定切换（锁定 = 始终在最上层，解锁后允许被其他窗口覆盖）
+        // 穿透锁定切换：锁定 = 歌词窗口鼠标穿透（点击/悬停直接落到底层应用，
+        // 防止工作时误触歌词），解锁 = 恢复可拖动定位。置顶不再参与锁定语义
         ipcMain.on('lyrics-window-lock-toggle', () => {
             if (!this.lyricsWindow || this.lyricsWindow.isDestroyed()) return;
             this.lyricsLocked = !this.lyricsLocked;
-            this.lyricsWindow.setAlwaysOnTop(this.lyricsLocked, 'screen-saver');
+            this.applyLyricsMousePass();
             this.lyricsWindow.webContents.send('lyrics-lock-changed', this.lyricsLocked);
+        });
+
+        // 指针进入/离开控制条：穿透态下只有按钮条区域临时恢复交互
+        ipcMain.on('lyrics-window-hover', (event, onStrip) => {
+            this.lyricsPointerOnStrip = !!onStrip;
+            this.applyLyricsMousePass();
         });
         
         // 歌词窗口拖动开始

@@ -112,6 +112,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
     desktopLyrics: {
         close: () => ipcRenderer.send('lyrics-window-close'),
         toggleLock: () => ipcRenderer.send('lyrics-window-lock-toggle'),
+        // 指针进入/离开右侧控制条：穿透态下据此临时恢复交互（不然锁了就再也点不到按钮）
+        sendHover: (onStrip) => ipcRenderer.send('lyrics-window-hover', onStrip),
         onLockChanged: (callback) => {
             ipcRenderer.on('lyrics-lock-changed', (event, locked) => callback(locked));
         },
