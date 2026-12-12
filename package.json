@@ -1,6 +1,6 @@
 {
   "name": "sakura-echo",
-  "version": "1.3.1",
+  "version": "1.3.2",
   "description": "Sakura Echo - 听力 / 播客 / 音乐学习伴侣（隐私优先）",
   "main": "main.js",
   "scripts": {
@@ -88,9 +88,9 @@
       "oneClick": false,
       "allowToChangeInstallationDirectory": true,
       "installerIcon": "build/converted-image.ico",
-    "uninstallerIcon": "build/converted-image.ico",
-    "installerHeaderIcon": "build/converted-image.ico",
-    "createStartMenuShortcut": true,
+      "uninstallerIcon": "build/converted-image.ico",
+      "installerHeaderIcon": "build/converted-image.ico",
+      "createStartMenuShortcut": true,
       "shortcutName": "Sakura Echo"
     }
   }
