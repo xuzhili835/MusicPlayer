@@ -5,13 +5,16 @@ const https = require('https');
 const http = require('http');
 
 class LyricsManager {
-    constructor(lyricsDir = null, tempDir = null, toolsManager = null) {
+    constructor(lyricsDir = null, tempDir = null, toolsManager = null, netArgsProvider = null) {
         // 如果传入了路径参数则使用，否则使用默认路径（向后兼容）
         this.lyricsDir = lyricsDir || path.join(__dirname, 'lyrics');
         this.tempDir = tempDir || path.join(__dirname, 'temp_downloads');
         this.toolsManager = toolsManager; // 用于解析 yt-dlp 的真实可执行路径
-        this.proxy = ''; // 可选代理（YouTube 等场景由主进程注入）
-        this.subLanguages = ['zh-Hans', 'zh', 'en']; // 按优先级尝试的字幕语言
+        this.netArgs = netArgsProvider;   // 主进程统一网络参数（UA/Referer/代理/cookies），字幕下载与音频下载同一套
+        this.proxy = ''; // 兜底代理（无 netArgs 注入时才用）
+        // 按优先级尝试的字幕语言。ai-zh 是 B站 AI 字幕的语言码（yt-dlp 对
+        // B站自动字幕只认 ai-zh，不叫 zh）——漏了它 B站自动字幕永远下不到
+        this.subLanguages = ['zh-Hans', 'ai-zh', 'zh', 'en'];
         this.ensureLyricsDir();
     }
 
@@ -556,40 +559,39 @@ class LyricsManager {
     async downloadLyrics(videoUrl, songTitle, onProgress = null) {
         try {
             console.log(`开始下载歌词: ${songTitle}`);
-            
+
             // 尝试下载字幕
             onProgress?.({ progress: 0, status: '正在查找字幕...' });
             const subtitlePath = await this.downloadSubtitles(videoUrl, songTitle, onProgress);
-            
+
             if (!subtitlePath) {
                 console.log('没有找到可用的字幕');
                 return null;
             }
 
-            // 转换为LRC格式
+            // 转换为LRC格式（转换后无论成败都清理临时字幕文件——
+            // 此前转换失败直接 return，残留文件会被下一轮"按前缀找文件"
+            // 误当成刚下好的新字幕返回）
             onProgress?.({ progress: 90, status: '正在转换字幕...' });
-            const lrcContent = await this.convertToLrc(subtitlePath);
-            
+            let lrcContent = null;
+            try {
+                lrcContent = await this.convertToLrc(subtitlePath);
+            } finally {
+                await fs.unlink(subtitlePath).catch(() => {});
+            }
+
             if (!lrcContent) {
                 console.log('字幕转换失败');
                 return null;
             }
 
-            // 保存LRC文件（标注来源：平台字幕）
-            const lrcPath = this.getLrcPath(songTitle);
+            // 保存LRC文件（标注来源：平台字幕；saveLyrics 自带覆盖备份 .lrc.bak）
             onProgress?.({ progress: 96, status: '正在保存歌词...' });
-            await fs.writeFile(lrcPath, `[source:subtitle]\n${lrcContent}`, 'utf8');
-            
-            // 清理临时文件
-            try {
-                await fs.unlink(subtitlePath);
-            } catch (error) {
-                console.log('清理临时文件失败:', error);
-            }
+            await this.saveLyrics(songTitle, lrcContent, 'subtitle');
 
-            console.log(`歌词下载完成: ${lrcPath}`);
+            console.log(`歌词下载完成: ${this.getLrcPath(songTitle)}`);
             onProgress?.({ progress: 100, status: '歌词下载完成' });
-            return lrcPath;
+            return this.getLrcPath(songTitle);
         } catch (error) {
             console.error('下载歌词失败:', error);
             return null;
@@ -601,6 +603,8 @@ class LyricsManager {
         try {
             const cleanTitle = this.cleanFileName(songTitle);
             const outputTemplate = path.join(this.tempDir, `${cleanTitle}.%(ext)s`);
+            // 本轮产物判定线：只认这次 yt-dlp 启动之后落盘的文件
+            const startedAt = Date.now() - 5000;
 
             // 通过工具管理器解析 yt-dlp 真实路径（兼容仅内置 bin 的场景）
             let ytdlpPath = 'yt-dlp';
@@ -615,20 +619,24 @@ class LyricsManager {
                 '--write-auto-subs',
                 '--skip-download',
                 '--sub-lang', this.subLanguages.join(','),
-                '--output', outputTemplate,
-                // 浏览器 UA（B站风控必需）
-                '--user-agent',
-                'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36'
+                '--output', outputTemplate
             ];
 
-            // 站点专属 Referer（规避 B站 412 风控）
-            if (/bilibili\.com|b23\.tv/i.test(videoUrl)) {
-                args.push('--add-headers', 'Referer:https://www.bilibili.com/');
-            }
-
-            // 代理（主进程注入，YouTube 场景）
-            if (this.proxy) {
-                args.push('--proxy', this.proxy);
+            if (this.netArgs) {
+                // 主进程统一的网络参数（UA / Referer / 代理 / cookies）：
+                // B站 412 风控必须带 buvid 或用户 cookies，音频下载与字幕下载
+                // 必须同一套规则——此前字幕下载裸奔，正是"明明有字幕拿不到"的主因之一
+                args.push(...await this.netArgs(videoUrl));
+            } else {
+                // 无注入时的兜底（保持旧行为：基础 UA / Referer / 代理）
+                args.push('--user-agent',
+                    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36');
+                if (/bilibili\.com|b23\.tv/i.test(videoUrl)) {
+                    args.push('--add-headers', 'Referer:https://www.bilibili.com/');
+                }
+                if (this.proxy) {
+                    args.push('--proxy', this.proxy);
+                }
             }
 
             args.push(videoUrl);
@@ -636,27 +644,53 @@ class LyricsManager {
             console.log('下载字幕:', ytdlpPath, args.join(' '));
             await this.runYtDlp(ytdlpPath, args, onProgress);
 
-            // 按语言优先级查找下载的字幕文件。yt-dlp 可能给自动字幕追加
-            // "-orig"、"-auto" 等后缀，因此不能只检查精确文件名。
+            // 收集本轮落盘的字幕文件（mtime 判定线过滤掉历史残留）
             const subtitleFormats = ['srt', 'vtt', 'ass'];
-            const downloadedFiles = await fs.readdir(this.tempDir);
+            let names = [];
+            try {
+                names = await fs.readdir(this.tempDir);
+            } catch (e) { /* 目录不存在即无产物 */ }
+            const mine = [];
+            for (const name of names) {
+                const lower = name.toLowerCase();
+                if (!lower.startsWith(cleanTitle.toLowerCase() + '.')) continue;
+                if (!subtitleFormats.some(ext => lower.endsWith('.' + ext))) continue;
+                try {
+                    const st = await fs.stat(path.join(this.tempDir, name));
+                    if (st.isFile() && st.mtimeMs >= startedAt) mine.push(name);
+                } catch (e) { /* 文件刚好消失，忽略 */ }
+            }
+
+            // 按语言优先级挑选（yt-dlp 给自动字幕追加 "-orig"/"-auto" 等后缀，
+            // 必须按前缀匹配而非精确文件名）
+            let picked = null;
             for (const lang of this.subLanguages) {
                 for (const ext of subtitleFormats) {
                     const prefix = `${cleanTitle}.${lang}`.toLowerCase();
-                    const file = downloadedFiles.find(name =>
-                        name.toLowerCase().startsWith(prefix) && name.toLowerCase().endsWith(`.${ext}`));
-                    if (file) return path.join(this.tempDir, file);
+                    const file = mine.find(n =>
+                        n.toLowerCase().startsWith(prefix) && n.toLowerCase().endsWith(`.${ext}`));
+                    if (file) { picked = file; break; }
+                }
+                if (picked) break;
+            }
+            // 兜底：无语言后缀的字幕文件
+            if (!picked) {
+                for (const ext of subtitleFormats) {
+                    const file = mine.find(n =>
+                        n.toLowerCase() === `${cleanTitle}.${ext}`.toLowerCase());
+                    if (file) { picked = file; break; }
                 }
             }
 
-            // 兜底：查找无语言后缀的字幕文件
-            for (const ext of subtitleFormats) {
-                const file = downloadedFiles.find(name =>
-                    name.toLowerCase() === `${cleanTitle}.${ext}`.toLowerCase());
-                if (file) return path.join(this.tempDir, file);
+            // 清理本轮未选中的其他语言/格式残留（多语言一次会下好几个文件，
+            // 此前只删选中的那一个，其余永远躺在 temp 目录里）
+            for (const name of mine) {
+                if (name !== picked) {
+                    await fs.unlink(path.join(this.tempDir, name)).catch(() => {});
+                }
             }
 
-            return null;
+            return picked ? path.join(this.tempDir, picked) : null;
         } catch (error) {
             console.error('下载字幕失败:', error.message);
             return null;
@@ -666,14 +700,19 @@ class LyricsManager {
     // 使用 --newline 将 yt-dlp 的实时输出拆行，供界面显示字幕下载百分比。
     runYtDlp(executable, args, onProgress) {
         return new Promise((resolve, reject) => {
-            const child = spawn(executable, [...args, '--newline'], { windowsHide: true });
+            // --newline 插在 URL 之前（最后一个参数是 URL）
+            const finalArgs = [...args];
+            finalArgs.splice(finalArgs.length - 1, 0, '--newline');
+            const child = spawn(executable, finalArgs, { windowsHide: true });
             let stderr = '';
             let settled = false;
             let timedOut = false;
+            // 180s：YouTube 走代理时元数据+字幕拉取经常超过 60s（此前的 60s
+            // 会把慢而能成功的下载误杀）
             const timeout = setTimeout(() => {
                 timedOut = true;
                 child.kill();
-            }, 60000);
+            }, 180000);
             const finish = (error = null) => {
                 if (settled) return;
                 settled = true;
@@ -709,22 +748,64 @@ class LyricsManager {
         try {
             const content = await fs.readFile(subtitlePath, 'utf8');
             const ext = path.extname(subtitlePath).toLowerCase();
-            
+
+            let lrc = null;
             switch (ext) {
                 case '.srt':
-                    return this.convertSrtToLrc(content);
+                    lrc = this.convertSrtToLrc(content);
+                    break;
                 case '.vtt':
-                    return this.convertVttToLrc(content);
+                    lrc = this.convertVttToLrc(content);
+                    break;
                 case '.ass':
-                    return this.convertAssToLrc(content);
+                    lrc = this.convertAssToLrc(content);
+                    break;
                 default:
                     console.log('不支持的字幕格式:', ext);
                     return null;
             }
+            if (!lrc) return null;
+            // 自动字幕（YouTube auto / B站 AI）是滚动式：相邻两条常是
+            // "前一条是后一条的前缀"（内容逐步生长），直接逐行转 LRC 会让
+            // 桌面歌词把同一句跳两三跳
+            return this.dedupeRollingLines(lrc);
         } catch (error) {
             console.error('读取字幕文件失败:', error);
             return null;
         }
+    }
+
+    // 滚动字幕去重：丢弃被下一条包含的近邻行（保留更完整的后者）。
+    // 仅两种模式触发：完全相同的极近重复（<1.2s，真实歌词不会这样），
+    // 或"前缀生长"（>=4 字且 <3s 内被下一条扩展——滚动字幕的典型形态）。
+    // 相距较远的副歌重复不受影响。
+    dedupeRollingLines(lrcContent) {
+        const rows = String(lrcContent || '').split('\n')
+            .map(raw => ({ raw, p: this.parseLrcLine(raw) }))
+            .filter(r => r.p && r.p.text);
+        const keep = [];
+        for (let i = 0; i < rows.length; i++) {
+            const cur = rows[i], nxt = rows[i + 1];
+            if (nxt) {
+                const dt = nxt.p.time - cur.p.time;
+                const a = cur.p.text, b = nxt.p.text;
+                if ((a === b && dt < 1.2) ||
+                    (b !== a && a.length >= 4 && b.startsWith(a) && dt >= 0 && dt < 3)) {
+                    continue; // 丢当前行，保更完整的下一行
+                }
+            }
+            keep.push(cur.raw);
+        }
+        return keep.join('\n');
+    }
+
+    // 字幕多行合并：SRT/VTT 的双行是同一句的折行。中文/日文/韩文必须
+    // 无缝拼接（加空格会在桌面歌词显示"我 今天 很开心"），拉丁文本保持空格
+    joinSubtitleLines(parts) {
+        const glued = parts.join('');
+        const cjk = (glued.match(/[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/g) || []).length;
+        const visible = glued.replace(/\s/g, '').length || 1;
+        return cjk / visible >= 0.3 ? glued : parts.join(' ');
     }
 
     // 将SRT格式转换为LRC格式
@@ -761,7 +842,7 @@ class LyricsManager {
                         }
                         
                         if (lyricsText.length > 0) {
-                            lrcLines.push(`[${startTime}]${lyricsText.join(' ')}`);
+                            lrcLines.push(`[${startTime}]${this.joinSubtitleLines(lyricsText)}`);
                         }
                     }
                 }
@@ -810,7 +891,7 @@ class LyricsManager {
                         }
                         
                         if (lyricsText.length > 0) {
-                            lrcLines.push(`[${startTime}]${lyricsText.join(' ')}`);
+                            lrcLines.push(`[${startTime}]${this.joinSubtitleLines(lyricsText)}`);
                         }
                         continue;
                     }
@@ -877,16 +958,16 @@ class LyricsManager {
     // 解析ASS时间格式
     parseAssTimeToLrc(timeStr) {
         try {
-            // ASS格式: H:MM:SS.CC
+            // ASS格式: H:MM:SS.CC（CC 为百分秒）
             const parts = timeStr.split(':');
             if (parts.length === 3) {
-                const hours = parseInt(parts[0], 10);
-                const minutes = parseInt(parts[1], 10) + hours * 60;
-                const seconds = parseFloat(parts[2]);
-                
-                return `${minutes.toString().padStart(2, '0')}:${Math.floor(seconds).toString().padStart(2, '0')}.00`;
+                const hours = parseInt(parts[0], 10) || 0;
+                const minutes = (parseInt(parts[1], 10) || 0) + hours * 60;
+                const seconds = parseFloat(parts[2]) || 0;
+                // 保留百分秒精度——此前 Math.floor 丢 CC，每行都被取整到整秒
+                return `${String(minutes).padStart(2, '0')}:${seconds.toFixed(2).padStart(5, '0')}`;
             }
-            
+
             return '00:00.00';
         } catch (error) {
             console.error('ASS时间解析失败:', error);
@@ -1016,6 +1097,8 @@ class LyricsManager {
         try {
             const lrcPath = this.getLrcPath(songTitle);
             await fs.unlink(lrcPath);
+            // 覆盖备份一并清掉
+            await fs.unlink(lrcPath + '.bak').catch(() => {});
             console.log(`歌词文件已删除: ${lrcPath}`);
             return true;
         } catch (error) {
@@ -1033,7 +1116,9 @@ class LyricsManager {
         return '';
     }
 
-    // 保存手动编辑的歌词（source: lrclib/whisper/subtitle/manual，写进文件头供面板显示来源）
+    // 保存手动编辑的歌词（source: lrclib/whisper/subtitle/manual，写进文件头供面板显示来源）。
+    // 覆盖前把旧版备份成 .lrc.bak（"重新获取歌词"会静默冲掉手动编辑/在线词，
+    // 出问题可手动把 .bak 改回 .lrc 恢复）
     async saveLyrics(songTitle, lrcContent, source = null) {
         try {
             const lrcPath = this.getLrcPath(songTitle);
@@ -1041,6 +1126,9 @@ class LyricsManager {
             if (source && !/^\[source:/im.test(content)) {
                 content = `[source:${source}]\n` + content.replace(/^\uFEFF/, '');
             }
+            try {
+                await fs.copyFile(lrcPath, lrcPath + '.bak');
+            } catch (e) { /* 首次保存没有旧文件，正常 */ }
             await fs.writeFile(lrcPath, content, 'utf8');
             console.log(`歌词已保存: ${lrcPath}`);
             return true;

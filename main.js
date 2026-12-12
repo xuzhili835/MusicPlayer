@@ -33,7 +33,8 @@ class BiliMusicPlayer {
         
         // 初始化歌词管理器，传入正确的路径和工具管理器（解析 yt-dlp 路径）
         this.toolsManager = new ToolsManager();
-        this.lyricsManager = new LyricsManager(this.lyricsDir, this.tempDir, this.toolsManager);
+        this.lyricsManager = new LyricsManager(this.lyricsDir, this.tempDir, this.toolsManager,
+            (url) => this.getNetworkArgs(url));
 
 
         // 下载进程追踪（用于取消下载）
@@ -1844,10 +1845,8 @@ $v = -2
                 event.sender.send('lyrics-download-progress', progress);
             });
         });
-
-        ipcMain.handle('lyrics-search', async (event, query) => {
-            return await this.lyricsManager.searchLyrics(query);
-        });
+        // 注：曾有 lyrics-search 处理器调用不存在的 searchLyrics 方法（一旦
+        // 触发必抛 TypeError），preload/渲染端均无引用，已删除
 
         ipcMain.handle('lyrics-get', async (event, title) => {
             const result = await this.lyricsManager.getLyrics(title);
@@ -2967,48 +2966,62 @@ $v = -2
                 console.log('音量同步失败（不影响下载）:', error.message);
             }
 
-            // 阶段 4: 获取歌词（合并后的单一链路：平台字幕 → 在线匹配 → 本地识别）
+            // 阶段 4: 获取歌词——与右键"获取歌词"同一优先级：
+            // ① LRCLIB 在线歌词库（同步歌词质量最高，且比跑 yt-dlp 抓字幕更快）
+            // ② 平台字幕（作者字幕优先；B站搬运的机翻自动字幕质量参差，只作兜底）
+            // ③ 本地 AI 识别
+            // 此前顺序是字幕优先：B站视频多半挂着自动字幕，一命中就保存，
+            // 在线库的优质同步歌词反而永远轮不到，且两条链路口径还不一致
             sendStage('正在获取歌词...');
             if (options.getLyrics !== false) {
                 let gotLyrics = false;
-                try {
-                    const proxy = await this.database.getSetting('download_proxy', '');
-                    this.lyricsManager.proxy = (proxy && typeof proxy === 'string') ? proxy.trim() : '';
-                    const result = await this.lyricsManager.downloadLyrics(url, videoInfo.title, (progress) => {
-                        if (this.mainWindow) {
-                            this.mainWindow.webContents.send('lyrics-download-progress', progress);
-                        }
-                    });
-                    gotLyrics = !!result;
-                } catch (error) {
-                    console.log('下载字幕失败:', error.message);
-                }
 
-                // 平台没有字幕 → 在线歌词库（LRCLIB；纯文本版本会由对齐管线
-                // 自动用本地识别补时间轴）
-                if (!gotLyrics) {
-                    try {
-                        if (this.mainWindow) {
-                            this.mainWindow.webContents.send('transcribe-status', '正在匹配在线歌词库...');
-                        }
-                        const m = await this.lyricsManager.matchOnlineLyrics(videoInfo.title, videoInfo.uploader, videoInfo.duration);
-                        if (m && (m.syncedLyrics || m.plainLyrics)) {
-                            await this.lyricsManager.saveLyrics(videoInfo.title, m.syncedLyrics || m.plainLyrics, 'lrclib');
-                            gotLyrics = true;
-                            // 纯文本无时间轴：自动用本地识别补时间轴（文本保留在线版本）
-                            if (!m.syncedLyrics) {
-                                const ts = await this.timestampPlainLyrics(songId);
-                                if (ts && ts.success && this.mainWindow) {
-                                    this.mainWindow.webContents.send('transcribe-status', ts.message);
+                // 1) LRCLIB（纯文本版本由对齐管线自动用本地识别补时间轴）
+                try {
+                    if (this.mainWindow) {
+                        this.mainWindow.webContents.send('transcribe-status', '正在匹配在线歌词库...');
+                    }
+                    const m = await this.lyricsManager.matchOnlineLyrics(videoInfo.title, videoInfo.uploader, videoInfo.duration);
+                    if (m && (m.syncedLyrics || m.plainLyrics)) {
+                        await this.lyricsManager.saveLyrics(videoInfo.title, m.syncedLyrics || m.plainLyrics, 'lrclib');
+                        gotLyrics = true;
+                        if (!m.syncedLyrics) {
+                            const ts = await this.timestampPlainLyrics(songId);
+                            if (ts && ts.success && this.mainWindow) {
+                                this.mainWindow.webContents.send('transcribe-status', ts.message);
+                            }
+                        } else {
+                            // 同步歌词：自动校准时间轴（B站搬运常垫前奏/轻微变速，
+                            // 时长匹配≠无偏移；与右键获取流程同一处理）
+                            try {
+                                const a = await this.alignLyrics(songId);
+                                if (a && a.success && this.mainWindow) {
+                                    this.mainWindow.webContents.send('transcribe-status', a.message);
                                 }
+                            } catch (alignError) {
+                                console.log('自动校准失败（歌词保持在线原轴）:', alignError.message);
                             }
                         }
+                    }
+                } catch (error) {
+                    console.log('在线歌词匹配失败:', error.message);
+                }
+
+                // 2) 平台字幕（B站/YouTube 视频自带字幕，非识别）
+                if (!gotLyrics) {
+                    try {
+                        const result = await this.lyricsManager.downloadLyrics(url, videoInfo.title, (progress) => {
+                            if (this.mainWindow) {
+                                this.mainWindow.webContents.send('lyrics-download-progress', progress);
+                            }
+                        });
+                        gotLyrics = !!result;
                     } catch (error) {
-                        console.log('在线歌词匹配失败:', error.message);
+                        console.log('下载字幕失败:', error.message);
                     }
                 }
 
-                // 在线也没有 → 本地 AI 识别（模型就绪时）
+                // 3) 在线与平台都没有 → 本地 AI 识别（模型就绪时）
                 if (!gotLyrics) {
                     try {
                         const modelKey = await this.database.getSetting('whisper_model', 'small');
